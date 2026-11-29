@@ -31,7 +31,9 @@ BACKUP_SIZES=()
 # -buildupdate runs two passes; the build pass's directory counts are kept here.
 BUILD_DIRS_PROCESSED=0
 BUILD_DIRS_SKIPPED=0
+# shellcheck disable=SC2034
 DOCKERHUB_LOGGED_IN_USER=""
+# shellcheck disable=SC2034
 DHI_LOGGED_IN_USER=""
 DHI_REGISTRY="dhi.io"
 
@@ -940,6 +942,7 @@ build_cleanup() {
     prune_dated_tags
 
     local step out bytes
+    local -a step_args
     for step in \
         "container prune -f" \
         "image prune -f" \
@@ -948,7 +951,8 @@ build_cleanup() {
         "network prune -f"
     do
         log "${CYAN}Running: docker $step${RESET}"
-        out=$(docker $step 2>&1)
+        read -r -a step_args <<< "$step"
+        out=$(docker "${step_args[@]}" 2>&1)
         echo "$out" | tee -a "$LOG_PATH"
         bytes=$(echo "$out" | parse_reclaimed_bytes)
         [ -n "$bytes" ] && CLEANUP_RECLAIMED_BYTES=$((CLEANUP_RECLAIMED_BYTES + bytes))

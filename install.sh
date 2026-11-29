@@ -63,7 +63,10 @@ ok()   { echo "  ✓ $*"; }
 warn() { echo "  ! $*"; }
 die()  { echo "  ✗ $*" >&2; exit 1; }
 
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" 2>/dev/null && pwd || pwd)"
+SCRIPT_DIR="$PWD"
+if _resolved="$(readlink -f "$0" 2>/dev/null || echo "$0")" && _dir="$(cd "$(dirname "$_resolved")" 2>/dev/null && pwd)"; then
+    SCRIPT_DIR="$_dir"
+fi
 if [[ -z "$STACKS" ]]; then
     if [[ -f "$SCRIPT_DIR/docker-compose.yml" && -f "$SCRIPT_DIR/env.example" ]]; then
         STACKS="$(dirname "$SCRIPT_DIR")"

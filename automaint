@@ -166,7 +166,8 @@ restore_test_due() {
 # Restore today's snapshot of every stack into a scratch dir and check it.
 # TMPDIR is the same path on the host, so restore-test scripts can mount it.
 restore_test() {
-    local snap="$BACKUP_DIR/daily/$(date +%F)"
+    local snap
+    snap="$BACKUP_DIR/daily/$(date +%F)"
     say "restore test of $snap"
     SNAP="$snap" WORK="${TMPDIR:-/tmp}/restore-test" STATE_DIR="$STATE_DIR" LOG="$LOG" STACKS_DIR="$STACKS_DIR" python3 - <<'PYEOF2'
 import datetime as dt, json, os, shutil, subprocess as sp
@@ -479,7 +480,11 @@ run_once() {
                 sleep 15
                 pub_wait=$((pub_wait + 15))
             done
-            [ -f "$LOG_DIR/.publishing" ] && say "warning: publishing host still running after ${pub_wait}s; proceeding with current registry images" || say "publishing host finished after ${pub_wait}s"
+            if [ -f "$LOG_DIR/.publishing" ]; then
+                say "warning: publishing host still running after ${pub_wait}s; proceeding with current registry images"
+            else
+                say "publishing host finished after ${pub_wait}s"
+            fi
         fi
     fi
 
@@ -516,7 +521,11 @@ run_once() {
             timeout "$VULNSCAN_TIMEOUT" docker exec "$vs_c" python3 /app/vulnscan.py daily >> "$LOG" 2>&1
             rc=$?
         fi
-        [ "$rc" -eq 124 ] && say "vulnscan didn't finish within $VULNSCAN_TIMEOUT; stopped waiting" || say "vulnscan finished (exit $rc)"
+        if [ "$rc" -eq 124 ]; then
+            say "vulnscan didn't finish within $VULNSCAN_TIMEOUT; stopped waiting"
+        else
+            say "vulnscan finished (exit $rc)"
+        fi
     else
         say "no running vulnscan container; scan skipped"
     fi
