@@ -1,0 +1,12 @@
+.env
+config/automaint.conf
+config/docker-config.json
+docker-compose.override.yml
+backup-paths
+backups/
+logs/
+state/
+tmp/
+__pycache__/
+*.pyc
+.pytest_cache/

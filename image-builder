@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# image-builder: build the automaint image from ./Dockerfile.
+# Builds automaint:latest and :YYYYMMDD locally; --push also tags HUB_REPO
+# (default: morello/automaint) and pushes to Docker Hub.
+#
+# Usage:
+#   ./image-builder                    # build automaint:latest and :YYYYMMDD locally
+#   ./image-builder --push             # ... and push to Docker Hub
+#   ./image-builder --push --version v1.0.0
+
+set -euo pipefail
+
+IMAGE="${IMAGE:-automaint}"
+HUB_REPO="${HUB_REPO:-morello/${IMAGE}}"
+KIT_DIR="${KIT_DIR:-}"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+cd "$SCRIPT_DIR"
+
+PUSH=0
+VERSION=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --push) PUSH=1 ;;
+        --no-push) PUSH=0 ;;
+        --version) VERSION="${2:-}"; [[ -n "$VERSION" ]] || { echo "--version requires a tag" >&2; exit 2; }; shift ;;
+        -h|--help) awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$SCRIPT_DIR/${0##*/}"; exit 0 ;;
+        *) echo "unknown arg: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+DATE_TAG="$(date -u +%Y%m%d)"
+
+echo "==> Building ${IMAGE}:{latest,${DATE_TAG}${VERSION:+,${VERSION}}}"
+build_tags=(--tag "${IMAGE}:latest" --tag "${IMAGE}:${DATE_TAG}")
+[[ -n "$VERSION" ]] && build_tags+=(--tag "${IMAGE}:${VERSION}")
+
+docker build --pull --no-cache \
+    "${build_tags[@]}" \
+    --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    ${VERSION:+--label "org.opencontainers.image.version=${VERSION}"} \
+    .
+
+echo "==> Smoke test: tools, bundled cc.sh, and docker-push-guard"
+docker run --rm --entrypoint bash "${IMAGE}:latest" -c \
+    'set -e
+     for t in bash rsync python3 curl tput awk sed grep od sha1sum timeout docker; do
+         command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }
+     done
+     docker --version
+     docker compose version
+     docker buildx version
+     /usr/local/lib/automaint/cc.sh -help >/dev/null
+     automaint help >/dev/null
+     if PUSH=0 docker push example.invalid/test:latest 2>/dev/null; then
+         echo "docker-push-guard failed to block push when PUSH=0"
+         exit 1
+     fi
+     echo "tools, bundled cc.sh, and push-guard OK"' | sed 's/^/    /'
+
+echo "==> Checking scanner coverage (every binary visible to grype)"
+COVERAGE="${SCAN_COVERAGE:-$SCRIPT_DIR/../vulnscan/scan-coverage}"
+if [[ -x "$COVERAGE" ]]; then
+    "$COVERAGE" "${IMAGE}:latest" | sed 's/^/    /'
+else
+    echo "    warning: $COVERAGE not found; coverage not checked" >&2
+fi
+
+if [[ "$PUSH" -eq 1 ]]; then
+    push_tags=(latest "$DATE_TAG")
+    [[ -n "$VERSION" ]] && push_tags+=("$VERSION")
+    for t in "${push_tags[@]}"; do
+        echo "==> Pushing ${HUB_REPO}:${t}"
+        docker tag "${IMAGE}:${t}" "${HUB_REPO}:${t}"
+        for try in 1 2 3; do
+            docker push -q "${HUB_REPO}:${t}" && break
+            [[ "$try" -lt 3 ]] && { echo "    push failed (try $try/3); retrying in 5s…" >&2; sleep 5; } || exit 1
+        done
+    done
+    if [[ -n "$KIT_DIR" && -d "$(dirname "$KIT_DIR")" ]]; then
+        mkdir -p "$KIT_DIR"
+        cp -f docker-compose.yml env.example install.sh README.md "$KIT_DIR/"
+        chmod 644 "$KIT_DIR/docker-compose.yml" "$KIT_DIR/env.example" "$KIT_DIR/README.md"
+        chmod 755 "$KIT_DIR/install.sh"
+        echo "==> Deploy kit refreshed in $KIT_DIR"
+    fi
+    echo "==> Done. Pushed ${HUB_REPO}; nodes pick it up on their next run."
+else
+    echo "==> Done. ${IMAGE}:latest built locally (not pushed); the stacks run ${HUB_REPO}:latest."
+fi

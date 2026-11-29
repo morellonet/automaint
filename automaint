@@ -1,0 +1,627 @@
+#!/usr/bin/env bash
+# automaint: nightly maintenance of every compose stack on this host, done by
+# cc.sh (bundled at /usr/local/lib/automaint/cc.sh, or overridden via CC_SH).
+# Each night:
+#
+#   1. backup   cc.sh -backup to BACKUP_DIR, with KEEP_DAYS of dated,
+#               hard-linked snapshots (cc.sh -keep), unless BACKUP_ENABLED=0
+#   2. build +  cc.sh -buildupdate: rebuild every image built here (pushing
+#      update   configured stacks when PUSH=1), pull every external image,
+#               restart what changed. Skipped (build only) if the backup had
+#               errors, so no stack changes without a fresh backup.
+#   3. scan     vulnscan's daily scan (auto-detected if running), right after
+#               the updates, with this run's results on stdin
+#   4. self     if a newer automaint image arrived, a short-lived helper
+#               container recreates this one (it can't recreate itself)
+#
+# Weekly (RESTORE_TEST_DAY, after the backup): a restore test of that night's
+# snapshot. Each stack is copied back out to a scratch dir, its compose file
+# must validate there, every SQLite database in it must pass an integrity
+# check, and a stack's own executable `restore-test` script, if it has one,
+# runs on the copy.
+#
+# PING_URL (e.g. a healthchecks.io check): pinged at the start of each run and
+# with the result at the end, so a night that fails, or never happens because
+# the host or container is down, sends an alert from outside this network.
+#
+# This container's own stack (SELF_STACK) is passed to cc.sh as -self: built
+# and backed up, never stopped mid-run.
+#
+# Usage (inside the container):
+#   automaint schedule      default: run every day at AUTOMAINT_TIME
+#   automaint run           run once now (docker exec automaint automaint run)
+#   automaint status        show the last run's result
+#   automaint restore-test  test-restore today's snapshot now
+#   automaint ping-test     send one success ping to PING_URL (check the URL)
+#   automaint check-config  validate settings from environment and config file
+#
+# Settings come from environment / .env and optional config/automaint.conf.
+
+set -uo pipefail
+
+: "${SELF_STACK:=automaint}"
+: "${STACKS_DIR:=}"
+
+load_config_file() {
+    local cfg="${CONFIG_FILE:-}"
+    if [ -z "$cfg" ] && [ -n "$STACKS_DIR" ]; then
+        cfg="$STACKS_DIR/$SELF_STACK/config/automaint.conf"
+    fi
+    [ -n "$cfg" ] && [ -r "$cfg" ] || return 0
+    local line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        [[ "$key" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+        if [[ "$val" == \"*\" && "$val" == *\" ]] || [[ "$val" == \'*\' && "$val" == *\' ]]; then
+            val="${val:1:${#val}-2}"
+        fi
+        if [ -z "${!key:-}" ]; then
+            export "$key=$val"
+        fi
+    done < "$cfg"
+}
+
+detect_node() {
+    if [ -n "${NODE:-}" ]; then
+        echo "$NODE"
+        return 0
+    fi
+    local name=""
+    if [ -r /etc/host-hostname ]; then
+        name="$(tr -d '[:space:]' < /etc/host-hostname 2>/dev/null || true)"
+    fi
+    if [ -z "$name" ] && [ "${AUTOMAINT_SKIP_DOCKER_HOST:-0}" != 1 ]; then
+        name="$(docker info --format '{{.Name}}' 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if [ -z "$name" ]; then
+        name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo localhost)"
+    fi
+    echo "${name%%.*}"
+}
+
+load_config_file
+
+: "${CC_SH:=/usr/local/lib/automaint/cc.sh}"
+NODE="$(detect_node)"
+: "${AUTOMAINT_TIME:=02:00}"
+: "${KEEP_DAYS:=14}"
+: "${PUSH:=0}"
+: "${PUSH_STACKS:=}"
+: "${BACKUP_ENABLED:=1}"
+: "${BACKUP_DIR:=${STACKS_DIR:+$STACKS_DIR/$SELF_STACK/backups}}"
+: "${LOG_DIR:=${STACKS_DIR:+$STACKS_DIR/$SELF_STACK/logs}}"
+: "${VULNSCAN_CONTAINER:=auto}"
+: "${VULNSCAN_TIMEOUT:=3h}"
+: "${RESTORE_TEST_DAY:=Sun}"   # weekday (Mon..Sun), daily, or off
+: "${PING_URL:=}"
+
+STATE_DIR="${STACKS_DIR:+$STACKS_DIR/$SELF_STACK/state}"
+LOG="${LOG_DIR:+$LOG_DIR/cc-$NODE.log}"
+LOCK="${STATE_DIR:+$STATE_DIR/.running}"
+
+say() {
+    local line
+    line="$(date '+%Y-%m-%d %H:%M:%S') automaint[$NODE]: $*"
+    echo "$line"
+    [ -n "${LOG:-}" ] && echo "$line" >> "$LOG" 2>/dev/null
+}
+
+# One cc.sh pass. Its full output goes to the per-host log (cc.sh tees it).
+cc() {
+    "$CC_SH" "$STACKS_DIR" "$@" -self "$SELF_STACK" -logpath "$LOG" -logkeep "$KEEP_DAYS" </dev/null >/dev/null 2>&1
+}
+
+# healthchecks.io: <url>/start, <url> (success) or <url>/fail, with the
+# summary as the body. Never fails the run.
+hc_ping() {
+    [ -n "$PING_URL" ] || return 0
+    local url="$PING_URL${1:+/$1}"
+    curl -fsS -m 10 --retry 3 -o /dev/null --data-raw "${2:-}" "$url" 2>/dev/null && return 0
+    say "alert ping${1:+ ($1)} failed (alerting service unreachable, or PING_URL wrong?)"
+    return 1
+}
+
+resolve_vulnscan_container() {
+    case "${VULNSCAN_CONTAINER:-}" in
+        ""|off|OFF|none|NONE)
+            return 1 ;;
+        auto|AUTO)
+            local found
+            found="$(docker ps --filter "label=org.opencontainers.image.title=vulnscan" --format "{{.Names}}" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$found" ]; then
+                echo "$found"
+                return 0
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' vulnscan 2>/dev/null || true)" = "true" ]; then
+                echo "vulnscan"
+                return 0
+            fi
+            return 1 ;;
+        *)
+            if [ "$(docker inspect -f '{{.State.Running}}' "$VULNSCAN_CONTAINER" 2>/dev/null || true)" = "true" ]; then
+                echo "$VULNSCAN_CONTAINER"
+                return 0
+            fi
+            return 1 ;;
+    esac
+}
+
+restore_test_due() {
+    [ "${BACKUP_ENABLED:-1}" = "1" ] || return 1
+    case "$RESTORE_TEST_DAY" in
+        off|"") return 1 ;;
+        daily) return 0 ;;
+        *) [ "$(date +%a)" = "$RESTORE_TEST_DAY" ] ;;
+    esac
+}
+
+# Restore today's snapshot of every stack into a scratch dir and check it.
+# TMPDIR is the same path on the host, so restore-test scripts can mount it.
+restore_test() {
+    local snap="$BACKUP_DIR/daily/$(date +%F)"
+    say "restore test of $snap"
+    SNAP="$snap" WORK="${TMPDIR:-/tmp}/restore-test" STATE_DIR="$STATE_DIR" LOG="$LOG" STACKS_DIR="$STACKS_DIR" python3 - <<'PYEOF2'
+import datetime as dt, json, os, shutil, subprocess as sp
+
+snap, work, state, logf = os.environ["SNAP"], os.environ["WORK"], os.environ["STATE_DIR"], os.environ["LOG"]
+live_root = os.environ.get("STACKS_DIR", "")
+def log(msg):
+    if logf:
+        with open(logf, "a") as f:
+            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} restore-test: {msg}\n")
+
+def is_sqlite(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+def sqlite_ok(path):
+    """(ok, why). A database built with extensions standard SQLite lacks
+    (custom tokenizers/collations) can't be fully checked; it passes if it
+    opens and its pages are all readable."""
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            r = con.execute("PRAGMA integrity_check").fetchone()[0]
+            return r == "ok", r
+        except sqlite3.OperationalError as e:
+            if not any(w in str(e) for w in ("tokenizer", "collation", "no such module", "no such function")):
+                raise
+            pages = con.execute("PRAGMA page_count").fetchone()[0]
+            con.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            return pages > 0, f"partial check ({e})"
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        return False, str(e)
+
+results, dbs = [], 0
+shutil.rmtree(work, ignore_errors=True)
+os.makedirs(work)
+stacks = sorted(d for d in os.listdir(snap) if os.path.isdir(os.path.join(snap, d))) if os.path.isdir(snap) else []
+for name in stacks:
+    dest, problems, notes = os.path.join(work, name), [], []
+    r = sp.run(["rsync", "-a", f"{snap}/{name}/", f"{dest}/"], capture_output=True, text=True)
+    if r.returncode:
+        problems.append(f"copy failed: {r.stderr.strip()[-200:]}")
+    if os.path.isfile(os.path.join(dest, "docker-compose.yml")):
+        r = sp.run(["docker", "compose", "config", "-q"], cwd=dest, capture_output=True, text=True,
+                   env={**os.environ, "PWD": dest})
+        if r.returncode:
+            problems.append(f"compose file doesn't validate: {r.stderr.strip()[-200:]}")
+    for root, _, files in os.walk(dest):
+        for f in files:
+            path = os.path.join(root, f)
+            if is_sqlite(path):
+                dbs += 1
+                ok, why = sqlite_ok(path)
+                if not ok:
+                    problems.append(f"SQLite {os.path.relpath(path, dest)}: {why}")
+    # A database the live stack has must come back as a database (an empty or
+    # truncated copy isn't recognisable as SQLite, so the walk above skips it).
+    live = os.path.join(live_root, name)
+    for root, _, files in os.walk(live) if live_root and os.path.isdir(live) else ():
+        for f in files:
+            path = os.path.join(root, f)
+            if is_sqlite(path) and not is_sqlite(os.path.join(dest, os.path.relpath(path, live))):
+                problems.append(f"SQLite {os.path.relpath(path, live)} is missing or not a database in the backup")
+    hook = os.path.join(dest, "restore-test")
+    if os.access(hook, os.X_OK):
+        r = sp.run([hook, dest], cwd=dest, capture_output=True, text=True, timeout=600)
+        out = (r.stdout + r.stderr).strip().splitlines()
+        if r.returncode:
+            problems.append(f"restore-test failed: {out[-1] if out else 'exit ' + str(r.returncode)}")
+        elif out:
+            notes.append(out[-1])
+    log(f"{name}: {'ok' if not problems else '; '.join(problems)}{(' (' + '; '.join(notes) + ')') if notes else ''}")
+    results.append({"name": name, "ok": not problems, "problems": problems, "notes": notes})
+shutil.rmtree(work, ignore_errors=True)
+
+bad = [r for r in results if not r["ok"]]
+lines = [f"{len(results)} stacks restored from {os.path.basename(snap)}: compose files valid, {dbs} SQLite databases checked"
+         if results else f"No snapshot at {snap}"]
+lines += [n for r in results for n in r["notes"]]
+lines += [f"{r['name']}: {p}" for r in bad for p in r["problems"]]
+doc = {"snapshot": snap, "ok": bool(results) and not bad, "lines": lines, "stacks": results}
+with open(os.path.join(state, "restore-test.json"), "w") as f:
+    json.dump(doc, f, indent=2)
+print(("OK: " if doc["ok"] else "FAILED: ") + lines[0] + (f"; {len(bad)} failed" if bad else ""))
+PYEOF2
+}
+
+# This run's results for vulnscan (its --maintenance input) and for `status`.
+write_report() {
+    local started="$1" backup_rc="$2" update_mode="$3" bu_rc="$4"
+    STARTED="$started" BACKUP_RC="$backup_rc" UPDATE_MODE="$update_mode" BU_RC="$bu_rc" \
+    BACKUP_ENABLED="${BACKUP_ENABLED:-1}" NODE="$NODE" LOG="$LOG" PUSH="$PUSH" STATE_DIR="$STATE_DIR" python3 - <<'PYEOF'
+import datetime as dt, json, os
+
+state = os.environ["STATE_DIR"]
+backup_enabled = os.environ.get("BACKUP_ENABLED", "1") == "1"
+
+def load(name):
+    try:
+        with open(os.path.join(state, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+def plural(n, one, many=None):
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+def fmt_size(b):
+    for unit, n in (("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if b >= n:
+            return f"{b / n:.1f} {unit}"
+    return f"{b} B"
+
+b, u = load("backup.json"), load("buildupdate.json")
+steps, summary = [], []
+backup_detail, build_detail, update_detail = None, None, None
+
+if not backup_enabled:
+    steps.append({"name": "Backup", "ok": True, "lines": ["Skipped (BACKUP_ENABLED=0)"]})
+    summary.append("backup skipped")
+    backup_detail = {"ok": True, "skipped": True, "backups_done": 0, "errors": 0}
+elif b is None:
+    steps.append({"name": "Backup", "ok": False,
+                  "lines": [f"cc.sh stopped before finishing (exit {os.environ['BACKUP_RC']}); see the log"]})
+    backup_detail = {"ok": False, "errors": 1, "error_msg": f"cc.sh stopped before finishing (exit {os.environ['BACKUP_RC']})"}
+else:
+    sz = b.get("backup_size_bytes") or b.get("backup_bytes") or 0
+    sz_txt = f" ({fmt_size(sz)})" if sz else ""
+    lines = [f"{plural(b['backups_done'], 'stack')}{sz_txt} to {b['backup_root']}"]
+    if b.get("snapshot"):
+        lines.append(f"Snapshot {os.path.relpath(b['snapshot'], b['backup_root'])}"
+                     + (f"; removed {', '.join(b['snapshots_removed'])}" if b.get("snapshots_removed") else ""))
+    if b["errors"]:
+        lines.append(plural(b["errors"], "error") + "; see the log")
+    steps.append({"name": "Backup", "ok": b["errors"] == 0, "lines": lines})
+    summary.append(f"backed up {plural(b['backups_done'], 'stack')}{sz_txt}")
+    backup_detail = {
+        "ok": b["errors"] == 0,
+        "backups_done": b.get("backups_done", 0),
+        "backed_up": b.get("backed_up", []),
+        "failed_backups": b.get("failed_backups", []),
+        "backup_size_bytes": b.get("backup_size_bytes", 0),
+        "backup_sizes": b.get("backup_sizes", {}),
+        "backup_bytes": b.get("backup_bytes", 0),
+        "backup_root": b.get("backup_root", ""),
+        "snapshot": os.path.relpath(b["snapshot"], b["backup_root"]) if b.get("snapshot") and b.get("backup_root") else b.get("snapshot", ""),
+        "snapshots_removed": b.get("snapshots_removed", []),
+        "seconds": b.get("seconds", 0),
+        "errors": b.get("errors", 0),
+    }
+
+mode = os.environ["UPDATE_MODE"]
+if u is None:
+    steps.append({"name": "Build and update", "ok": False,
+                  "lines": [f"cc.sh stopped before finishing (exit {os.environ['BU_RC']}); see the log"]})
+    build_detail = {"ok": False, "errors": 1, "error_msg": f"cc.sh stopped before finishing (exit {os.environ['BU_RC']})"}
+else:
+    failed = u.get("failed_builds", [])
+    built = u.get("built_images", [])
+    lines = [f"{plural(u['images_built'], 'image')} built" + (f" ({', '.join(built)})" if built else "")
+             + (f", {len(failed)} failed: {', '.join(failed)}" if failed else "")]
+    if u.get("push"):
+        lines.append(f"Published with --push by {plural(u['builder_push_runs'], 'image-builder')}")
+    steps.append({"name": "Build", "ok": not failed, "lines": lines})
+    summary.append(f"built {plural(u['images_built'], 'image')}")
+    build_detail = {
+        "ok": not failed,
+        "images_built": u.get("images_built", 0),
+        "built_images": built,
+        "pushed_images": u.get("pushed_images", []),
+        "builds": u.get("builds", []),
+        "failed_builds": failed,
+        "cleanup_bytes": u.get("cleanup_bytes", 0),
+        "tags_removed": u.get("tags_removed", []),
+    }
+    if mode == "build":
+        steps.append({"name": "Update", "ok": False, "lines": ["Skipped: the backup had errors, so no stack was changed"]})
+        summary.append("update skipped")
+        update_detail = {"ok": False, "skipped": True, "reason": "Skipped: the backup had errors, so no stack was changed"}
+    else:
+        upd, down, rb = u.get("updated_services", []), u.get("stacks_not_started", []), u.get("rolled_back", [])
+        lines = [f"{plural(len(upd), 'image')} updated: {', '.join(upd)}" if upd
+                 else f"All {plural(u['images_current'], 'image')} already current"]
+        if rb:
+            lines.append(f"Rolled back (update not healthy, previous image restored): {', '.join(rb)}")
+        if down:
+            lines.append(f"Not started: {', '.join(down)}")
+        other = u["errors"] - len(failed) - len(down) - len(rb)
+        if other > 0:
+            lines.append(plural(other, "other error") + "; see the log")
+        steps.append({"name": "Update", "ok": not down and not rb and other <= 0, "lines": lines})
+        summary.append(f"updated {len(upd)}")
+        update_detail = {
+            "ok": not down and not rb and other <= 0,
+            "images_updated": u.get("images_updated", len(upd)),
+            "images_current": u.get("images_current", 0),
+            "updated_services": upd,
+            "updates": u.get("updates", []),
+            "rolled_back": rb,
+            "stacks_not_started": down,
+            "other_errors": max(0, other),
+        }
+
+rt = load("restore-test.json")
+if rt is not None:
+    steps.insert(1, {"name": "Restore test", "ok": rt["ok"], "lines": rt["lines"]})
+    summary.insert(1, "restore test " + ("OK" if rt["ok"] else "FAILED"))
+b_errs = 0 if not backup_enabled else (b or {}).get("errors", 1)
+errors = b_errs + (u or {}).get("errors", 1)
+summary.append(plural(errors, "error"))
+doc = {
+    "version": 1,
+    "host": os.environ["NODE"],
+    "started": os.environ["STARTED"],
+    "finished": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+    "ok": all(s["ok"] for s in steps),
+    "errors": errors,
+    "summary": (" · ".join(summary)).capitalize(),
+    "steps": steps,
+    "backup": backup_detail,
+    "build": build_detail,
+    "update": update_detail,
+    "restore_test": rt,
+    "log": os.environ["LOG"],
+}
+with open(os.path.join(state, "last-run.json.tmp"), "w") as f:
+    json.dump(doc, f, indent=2)
+os.replace(os.path.join(state, "last-run.json.tmp"), os.path.join(state, "last-run.json"))
+print(doc["summary"])
+PYEOF
+}
+
+# Recreate this container on a newer image, from a sibling helper container:
+# compose stops the old container (ending this script) before starting the new.
+self_update() {
+    local ref running latest
+    ref=$(docker inspect -f '{{.Config.Image}}' "$HOSTNAME" 2>/dev/null) || return 0
+    running=$(docker inspect -f '{{.Image}}' "$HOSTNAME" 2>/dev/null)
+    latest=$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)
+    if [ -z "$latest" ] || [ "$running" = "$latest" ]; then
+        say "self: $ref is current"
+        return 0
+    fi
+    say "self: newer $ref; recreating this container from a helper"
+    docker rm -f automaint-restart >/dev/null 2>&1
+    docker run -d --rm --name automaint-restart \
+        --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" \
+        -e HOME="$HOME" -e TZ="${TZ:-}" \
+        -v /var/run/docker.sock:/var/run/docker.sock \
+        -v "$STACKS_DIR/$SELF_STACK:$STACKS_DIR/$SELF_STACK:ro" -w "$STACKS_DIR/$SELF_STACK" \
+        --entrypoint sh "$ref" -c 'sleep 5; docker compose up -d' >/dev/null \
+        || say "self: helper failed to start; run 'docker compose up -d' in $STACKS_DIR/$SELF_STACK"
+}
+
+run_once() {
+    mkdir -p "$STATE_DIR" "$LOG_DIR" "${TMPDIR:-/tmp}"
+    if ! mkdir "$LOCK" 2>/dev/null; then
+        say "a run is already in progress (remove $LOCK if it isn't)"
+        hc_ping fail "automaint on $NODE: a run was still in progress"
+        return 1
+    fi
+    trap 'rmdir "$LOCK" 2>/dev/null; [ "$PUSH" = 1 ] && rm -f "$LOG_DIR/.publishing" 2>/dev/null' RETURN
+    local started backup_rc=0 bu_rc mode=buildupdate summary vs_c=""
+    started=$(date -Iseconds)
+    rm -f "$STATE_DIR/backup.json" "$STATE_DIR/buildupdate.json" "$STATE_DIR/restore-test.json"
+    [ "$PUSH" = 1 ] && echo "$NODE $started" > "$LOG_DIR/.publishing" 2>/dev/null
+    hc_ping start
+    say "starting: cc.sh $CC_SH, stacks $STACKS_DIR, backups $([ "$BACKUP_ENABLED" = 1 ] && echo "$BACKUP_DIR (keep $KEEP_DAYS days)" || echo "disabled"), push $PUSH$([ "$PUSH" = 1 ] && [ -n "$PUSH_STACKS" ] && echo " ($PUSH_STACKS)"); log $LOG"
+    if [ ! -x "$CC_SH" ]; then
+        say "ERROR: $CC_SH is missing or not executable"
+        hc_ping fail "automaint on $NODE: $CC_SH is missing"
+        return 1
+    fi
+    if ! docker info >/dev/null 2>&1; then
+        say "ERROR: cannot reach the Docker daemon on /var/run/docker.sock (if Docker was upgraded on the host with live-restore enabled, run '$CC_SH $STACKS_DIR -rebind' on the host)"
+        hc_ping fail "automaint on $NODE: cannot reach Docker daemon (stale docker.sock after host Docker upgrade? Run: $CC_SH $STACKS_DIR -rebind)"
+        return 1
+    fi
+
+    if [ "$BACKUP_ENABLED" = 1 ]; then
+        say "1/4 backup"
+        cc -backup -destination "$BACKUP_DIR" -keep "$KEEP_DAYS" -status "$STATE_DIR/backup.json"
+        backup_rc=$?
+        [ "$backup_rc" -ne 0 ] && mode=build && say "backup had errors (exit $backup_rc): building only, no stack updates tonight"
+        if restore_test_due; then
+            say "$(restore_test)"
+        fi
+    else
+        say "1/4 backup skipped (BACKUP_ENABLED=0)"
+    fi
+
+    vs_c="$(resolve_vulnscan_container || true)"
+    if [ -n "$vs_c" ]; then
+        say "baseline check (rescan before updates if last CVE data > 24h old)"
+        timeout "$VULNSCAN_TIMEOUT" docker exec "$vs_c" python3 /app/vulnscan.py baseline >> "$LOG" 2>&1 || true
+    fi
+
+    if [ "$PUSH" != 1 ] && [ -f "$LOG_DIR/.publishing" ]; then
+        local pub_wait=0 pub_age
+        pub_age=$(( $(date +%s) - $(stat -c %Y "$LOG_DIR/.publishing" 2>/dev/null || date +%s) ))
+        if [ "$pub_age" -lt 7200 ]; then
+            say "waiting for publishing host ($(cat "$LOG_DIR/.publishing" 2>/dev/null)) to finish pushing images..."
+            while [ -f "$LOG_DIR/.publishing" ] && [ "$pub_wait" -lt 1800 ]; do
+                sleep 15
+                pub_wait=$((pub_wait + 15))
+            done
+            [ -f "$LOG_DIR/.publishing" ] && say "warning: publishing host still running after ${pub_wait}s; proceeding with current registry images" || say "publishing host finished after ${pub_wait}s"
+        fi
+    fi
+
+    say "2/4 $([ "$mode" = build ] && echo build || echo 'build and update')"
+    local push=()
+    if [ "$PUSH" = 1 ]; then
+        push=(-push)
+        if [ -n "$PUSH_STACKS" ]; then
+            # shellcheck disable=SC2206
+            push+=(-pushonly $PUSH_STACKS)
+        fi
+    fi
+    cc "-$mode" "${push[@]}" -status "$STATE_DIR/buildupdate.json"
+    bu_rc=$?
+    [ "$PUSH" = 1 ] && rm -f "$LOG_DIR/.publishing" 2>/dev/null
+
+    summary=$(write_report "$started" "$backup_rc" "$mode" "$bu_rc")
+    cp -f "$STATE_DIR/last-run.json" "$LOG_DIR/automaint-$NODE.json" 2>/dev/null
+    say "result: $summary"
+    if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["ok"] else 1)' "$STATE_DIR/last-run.json"; then
+        hc_ping "" "$summary"
+    else
+        hc_ping fail "$summary"
+    fi
+
+    say "3/4 vulnscan"
+    vs_c="$(resolve_vulnscan_container || true)"
+    if [ -n "$vs_c" ]; then
+        # Time-limited: a hung scan mustn't hold the next night's run.
+        timeout "$VULNSCAN_TIMEOUT" docker exec -i "$vs_c" python3 /app/vulnscan.py daily --maintenance - \
+            < "$STATE_DIR/last-run.json" >> "$LOG" 2>&1
+        local rc=$?
+        if [ "$rc" -eq 2 ]; then    # an older vulnscan without --maintenance
+            timeout "$VULNSCAN_TIMEOUT" docker exec "$vs_c" python3 /app/vulnscan.py daily >> "$LOG" 2>&1
+            rc=$?
+        fi
+        [ "$rc" -eq 124 ] && say "vulnscan didn't finish within $VULNSCAN_TIMEOUT; stopped waiting" || say "vulnscan finished (exit $rc)"
+    else
+        say "no running vulnscan container; scan skipped"
+    fi
+
+    say "4/4 self-update"
+    self_update
+    say "done"
+}
+
+next_run() {
+    local now t
+    now=$(date +%s)
+    t=$(date -d "today $AUTOMAINT_TIME" +%s) || { echo "bad AUTOMAINT_TIME '$AUTOMAINT_TIME'" >&2; exit 1; }
+    [ "$t" -le "$now" ] && t=$(date -d "tomorrow $AUTOMAINT_TIME" +%s)
+    echo "$t"
+}
+
+schedule() {
+    trap 'say "stopping"; exit 0' TERM INT
+    rmdir "$LOCK" 2>/dev/null    # a run interrupted by a restart left it behind
+    mkdir -p "$LOG_DIR"
+    say "scheduler started: daily at $AUTOMAINT_TIME $(date +%Z) on $NODE; cc.sh $CC_SH"
+    if [ -f "$STATE_DIR/last-run.json" ] && [ $(( $(date +%s) - $(stat -c %Y "$STATE_DIR/last-run.json") )) -gt 108000 ]; then
+        say "warning: the last run was over 30 hours ago (container down at $AUTOMAINT_TIME?)"
+    fi
+    while true; do
+        local t
+        t=$(next_run)
+        say "idle; next run $(date -d "@$t" '+%Y-%m-%d %H:%M %Z')"
+        while [ "$(date +%s)" -lt "$t" ]; do
+            sleep $(( t - $(date +%s) < 300 ? t - $(date +%s) : 300 )) &
+            wait $!
+        done
+        run_once
+    done
+}
+
+status() {
+    if [ ! -f "$STATE_DIR/last-run.json" ]; then
+        echo "No run yet on $NODE."
+        return 0
+    fi
+    python3 - "$STATE_DIR/last-run.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(f"{d['host']}: {'OK' if d['ok'] else 'FAILED'}  {d['started']} → {d['finished']}")
+print(f"  {d['summary']}")
+for s in d["steps"]:
+    print(f"  {'✓' if s['ok'] else '✗'} {s['name']}")
+    for l in s["lines"]:
+        print(f"      {l}")
+print(f"  log: {d['log']}")
+PYEOF
+}
+
+check_config() {
+    local errs=0
+    err() { echo "ERROR: $*" >&2; errs=$((errs + 1)); }
+
+    [ -n "$STACKS_DIR" ] || err "STACKS_DIR is not set"
+    [ -z "$STACKS_DIR" ] || [ -d "$STACKS_DIR" ] || err "STACKS_DIR does not exist: $STACKS_DIR"
+    [ -n "$NODE" ] || err "NODE must not be empty"
+    [[ "$NODE" =~ ^[A-Za-z0-9._-]+$ ]] || err "NODE contains invalid characters: '$NODE'"
+    [[ "$AUTOMAINT_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || err "AUTOMAINT_TIME must be HH:MM (24h), got '$AUTOMAINT_TIME'"
+    [[ "$KEEP_DAYS" =~ ^[0-9]+$ ]] || err "KEEP_DAYS must be a non-negative integer, got '$KEEP_DAYS'"
+    [[ "$PUSH" =~ ^[01]$ ]] || err "PUSH must be 0 or 1, got '$PUSH'"
+    [[ "$BACKUP_ENABLED" =~ ^[01]$ ]] || err "BACKUP_ENABLED must be 0 or 1, got '$BACKUP_ENABLED'"
+    case "$RESTORE_TEST_DAY" in
+        Mon|Tue|Wed|Thu|Fri|Sat|Sun|daily|off) ;;
+        *) err "RESTORE_TEST_DAY must be Mon..Sun, daily, or off, got '$RESTORE_TEST_DAY'" ;;
+    esac
+    [[ "$VULNSCAN_TIMEOUT" =~ ^[0-9]+[smhd]?$ ]] || err "VULNSCAN_TIMEOUT must be a duration (e.g. 3h, 1800s), got '$VULNSCAN_TIMEOUT'"
+    if [ -n "$PING_URL" ] && ! [[ "$PING_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+        err "PING_URL must be an http(s) URL, got '$PING_URL'"
+    fi
+    [ -x "$CC_SH" ] || err "CC_SH is not executable: '$CC_SH'"
+    [ -n "$BACKUP_DIR" ] || err "BACKUP_DIR must not be empty"
+    [ -n "$LOG_DIR" ] || err "LOG_DIR must not be empty"
+
+    if [ "$errs" -eq 0 ]; then
+        echo "OK: configuration valid (node=$NODE, stacks=$STACKS_DIR, time=$AUTOMAINT_TIME, backup=$BACKUP_ENABLED, push=$PUSH)"
+        return 0
+    fi
+    return 1
+}
+
+need_settings() {
+    local v
+    for v in STACKS_DIR NODE; do
+        [ -n "${!v}" ] || { echo "automaint: $v is not set (see env.example)" >&2; exit 1; }
+    done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    case "${1:-schedule}" in
+        schedule) need_settings; check_config >/dev/null && schedule ;;
+        run) need_settings; run_once ;;
+        status) need_settings; status ;;
+        restore-test) need_settings; mkdir -p "$STATE_DIR"; restore_test ;;
+        check-config) check_config ;;
+        ping-test)
+            need_settings
+            [ -n "$PING_URL" ] || { echo "PING_URL is empty: set it in .env or config/automaint.conf, then docker compose up -d"; exit 1; }
+            hc_ping "" "automaint on $NODE: test ping" && echo "Ping sent; the check should show it within a minute." ;;
+        -h|--help|help) awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0" ;;
+        *) echo "usage: automaint [schedule|run|status|restore-test|ping-test|check-config]" >&2; exit 2 ;;
+    esac
+fi

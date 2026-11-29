@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Lint shell scripts
+        run: |
+          shellcheck automaint cc.sh docker-push-guard image-builder install.sh
+
+      - name: Build community fallback image and smoke-test
+        run: |
+          docker build \
+            --build-arg ALPINE_RUNTIME=alpine:3.23 \
+            --build-arg ALPINE_BUILD=alpine:3.23 \
+            -t automaint:ci .
+          docker run --rm --entrypoint bash automaint:ci -c '
+            set -e
+            for t in bash rsync python3 curl tput awk sed grep od sha1sum timeout docker; do
+              command -v "$t" >/dev/null
+            done
+            docker compose version >/dev/null
+            /usr/local/lib/automaint/cc.sh -help >/dev/null
+            automaint help >/dev/null
+            if PUSH=0 docker push example.invalid/test:latest 2>/dev/null; then
+              exit 1
+            fi
+          '
+          docker compose -f docker-compose.yml config -q

@@ -1,0 +1,59 @@
+name: automaint
+# Keep this file mode 644 and .env mode 600: automaint mounts docker.sock.
+#
+# cc.sh runs `docker compose` for sibling stacks from inside this container,
+# and the host's daemon resolves their bind mounts on the host. Mounting
+# STACKS_DIR and HOME at their host paths keeps relative and home-relative
+# compose mounts consistent with running compose directly on the host.
+services:
+  automaint:
+    image: ${AUTOMAINT_IMAGE:-morello/automaint:latest}
+    container_name: automaint
+    restart: unless-stopped
+    user: '${PUID:-1000}:${PGID:-1000}'
+    group_add:
+      - '${DOCKER_GID:-999}'
+    environment:
+      - TZ=${TZ:-UTC}
+      - NODE=${NODE:-}
+      - CC_SH=${CC_SH:-/usr/local/lib/automaint/cc.sh}
+      - STACKS_DIR=${STACKS_DIR:-..}
+      - SELF_STACK=automaint
+      - AUTOMAINT_TIME=${AUTOMAINT_TIME:-}
+      - KEEP_DAYS=${KEEP_DAYS:-}
+      - PUSH=${PUSH:-}
+      - PUSH_STACKS=${PUSH_STACKS:-}
+      - BACKUP_ENABLED=${BACKUP_ENABLED:-}
+      - BACKUP_DIR=${BACKUP_DIR:-}
+      - LOG_DIR=${LOG_DIR:-}
+      - VULNSCAN_CONTAINER=${VULNSCAN_CONTAINER:-}
+      - VULNSCAN_TIMEOUT=${VULNSCAN_TIMEOUT:-}
+      - RESTORE_TEST_DAY=${RESTORE_TEST_DAY:-}
+      - PING_URL=${PING_URL:-}
+      - HOME=${HOST_HOME:-/home/automaint}
+      # Same path on the host: image-builders may mount temp dirs into test containers.
+      - TMPDIR=${STACKS_DIR:-..}/automaint/tmp
+      # buildx keeps state in ~/.docker/buildx; store it in the writable /tmp tmpfs.
+      - BUILDX_CONFIG=/tmp/buildx
+      - TERM=xterm
+      - CC_HOST_ROOT=/host
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/hostname:/etc/host-hostname:ro
+      - ${STACKS_DIR:-..}:${STACKS_DIR:-..}
+      # Registry logins for builds, pulls, and pushes (use empty {} file if none).
+      - ${DOCKER_CONFIG_FILE:-./config/docker-config.json}:${HOST_HOME:-/home/automaint}/.docker/config.json:ro
+    tmpfs:
+      - /tmp:uid=${PUID:-1000},gid=${PGID:-1000},size=256m
+      # Writable HOME for buildx state; STACKS_DIR and config.json mount over it.
+      - ${HOST_HOME:-/home/automaint}:uid=${PUID:-1000},gid=${PGID:-1000},mode=0755,size=64m
+    cpus: 4
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

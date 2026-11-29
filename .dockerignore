@@ -1,0 +1,14 @@
+.git
+.github
+tests
+.env
+config
+backups
+logs
+state
+tmp
+backup-paths
+docker-compose*.yml
+README.md
+LICENSE
+install.sh

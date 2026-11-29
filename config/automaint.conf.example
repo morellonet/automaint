@@ -1,0 +1,13 @@
+# Optional plain-text configuration file for automaint.
+# Copy to config/automaint.conf. Environment variables in .env take precedence
+# over values defined here.
+
+# AUTOMAINT_TIME=02:00
+# BACKUP_ENABLED=1
+# KEEP_DAYS=14
+# RESTORE_TEST_DAY=Sun
+# PUSH=0
+# PUSH_STACKS=
+# VULNSCAN_CONTAINER=auto
+# VULNSCAN_TIMEOUT=3h
+# PING_URL=

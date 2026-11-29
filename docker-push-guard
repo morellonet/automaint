@@ -1,0 +1,14 @@
+#!/bin/sh
+# docker-push-guard: installed as /usr/local/bin/docker, ahead of the real
+# /usr/bin/docker. On a node with PUSH=0 it refuses every push (docker push,
+# docker image push, buildx --push), so a follower node that only pulls cannot
+# accidentally overwrite published registry tags.
+# Everything else goes straight to the real docker.
+if [ "${PUSH:-0}" != 1 ]; then
+    case " $* " in
+        " push "*|" image push "*|*" buildx "*" --push "*|*" buildx "*" --push="*)
+            echo "automaint: pushing is disabled on this node (PUSH=0); only a publishing host (PUSH=1) pushes" >&2
+            exit 1 ;;
+    esac
+fi
+exec "${REAL_DOCKER:-/usr/bin/docker}" "$@"
