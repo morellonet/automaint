@@ -794,6 +794,7 @@ ensure_dockerhub_login() {
     echo
     if echo "$pw" | docker login -u "$DOCKERHUB_USER" --password-stdin 2>&1 | tee -a "$LOG_PATH"; then
         log "${GREEN}Logged in to Docker Hub as $DOCKERHUB_USER.${RESET}"
+        # shellcheck disable=SC2034
         DOCKERHUB_LOGGED_IN_USER="$DOCKERHUB_USER"
         return 0
     else
