@@ -1,12 +1,64 @@
 # automaint
 
-Nightly maintenance orchestrator for Docker Compose stacks:
+**Simple, single-node nightly maintenance orchestrator—backups, restore verification, image rebuilds, rolling updates with automatic rollback, and optional vulnerability scanning—for Docker Compose hosts.**
 
-1. **Backup** — stops each stack briefly, mirrors it to `BACKUP_DIR` with dated hard-linked snapshots (`KEEP_DAYS`), and restarts it cleanly. (Disable with `BACKUP_ENABLED=0`.)
-2. **Restore test** — weekly (default `Sun`) verifies a snapshot by copying every stack to scratch space, validating compose files, checking SQLite database integrity, and running any executable `restore-test` hook.
-3. **Build & Update** — rebuilds any stack with an executable `image-builder` or `Dockerfile`, pulls external images, restarts changed containers, waits for healthchecks with automatic rollback on failure, and prunes old dangling/dated tags.
-4. **Vulnerability Scan** — if [vulnscan](https://github.com/morellonet/vulnscan) is running on the same host, locks a pre-update CVE baseline before updates and pipes maintenance results into `vulnscan` afterwards so the report shows CVEs resolved per image.
-5. **Self-Update & Alerting** — recreates itself via a short-lived helper container when a new `automaint` image arrives, and optionally pings a monitoring URL (such as healthchecks.io) on start, success, or failure.
+`automaint` keeps internal line-of-business (LOB) applications and third-party Compose stacks backed up, rebuilt on fresh base images, and up to date every night without a Kubernetes cluster or centralized management server.
+
+---
+
+## Design Philosophy & Scope Boundaries
+
+Small and medium-sized organizations building LOB applications with agentic workflows need reliable day-2 maintenance that any engineer or security architect can audit in ten minutes.
+
+`automaint` is deliberately optimized for **single-node operational simplicity**:
+
+- **What it does:** Automates nightly backups with hard-linked snapshots, verifies restores (Compose validation, SQLite integrity, custom `restore-test` hooks), rebuilds locally built LOB images, pulls upstream updates with healthcheck rollback, self-updates, and sends external dead-man's-switch alerts (`PING_URL`).
+- **Explicit non-goals (current scope):** `automaint` does **not** currently aggregate results across multiple nodes or provide centralized fleet management. Each host runs its own independent `automaint` container.
+- **Safe by default:** If a nightly backup fails, updates are automatically skipped (build-only) so no stack changes without a fresh backup. If an updated container fails its healthcheck, `automaint` rolls the stack back to its previous image ID.
+
+---
+
+## Complementary Ecosystem (Independent by Design)
+
+`automaint` works completely standalone—and pairs automatically with two complementary open-source projects on the same host:
+
+| Project | Role | Relationship |
+|---|---|---|
+| **[automaint](https://github.com/morellonet/automaint)** | Nightly backup, restore-test, rebuild, update + rollback, self-update, alerting | Works standalone; auto-detects a running `vulnscan` container (`VULNSCAN_CONTAINER=auto`) to trigger baseline + post-update scans |
+| **[vulnscan](https://github.com/morellonet/vulnscan)** | Daily Syft/Grype CVE scanning, registry update checks, HTML report & email digest | Works standalone; receives `automaint`'s `last-run.json` via stdin to render the **Nightly maintenance** card and CVEs resolved |
+| **[containerize-skill](https://github.com/morellonet/containerize-skill)** | Agent skill for packaging existing LOB repos onto minimal bases with `image-builder` and hardened Compose | Generates stacks conforming to `automaint`'s `image-builder`, `healthcheck`, `backup-paths`, and `restore-test` contracts |
+
+---
+
+## Single-Node Architecture & Nightly Flow
+
+```mermaid
+flowchart LR
+  Host["Docker Host (Single Node)"]
+  Stacks["Sibling Compose Stacks (STACKS_DIR)"]
+
+  subgraph AM["automaint Container (morello/automaint)"]
+    Sched["automaint Scheduler"]
+    CC["Bundled cc.sh Engine"]
+    Guard["docker-push-guard (PUSH=0 blocks push)"]
+  end
+
+  Backups["Local Backups & Daily Hard-Linked Snapshots"]
+  VS["Optional: vulnscan Container (baseline + daily --maintenance -)"]
+  Alert["External Alerting (PING_URL: /start, OK, /fail)"]
+
+  Host --> AM
+  Sched -->|"1. Backup + Weekly Restore Test"| CC
+  CC <--> Backups
+  Sched -->|"1b. Pre-update CVE Baseline"| VS
+  Sched -->|"2. Rebuild LOB Images & Pull Updates + Rollback"| CC
+  CC <--> Stacks
+  CC --> Guard
+  Sched -->|"3. Post-update Scan + Maintenance JSON"| VS
+  Sched -->|"4. Helper Self-Update & Status Ping"| Alert
+```
+
+For full architecture details, trust boundaries, and failure-handling sequence diagrams, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). For operational procedures and recovery steps, see [docs/RUNBOOK.md](docs/RUNBOOK.md).
 
 ---
 
@@ -18,7 +70,7 @@ Install **automaint** standalone:
 curl -fsSL https://raw.githubusercontent.com/morellonet/automaint/main/install.sh | bash
 ```
 
-Install **automaint + vulnscan** together in one command (recommended for full nightly updates + vulnerability reporting):
+Install **automaint + vulnscan** together in one command (recommended for full nightly updates + CVE reporting):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/morellonet/automaint/main/install.sh | bash -s -- --with-vulnscan
@@ -63,38 +115,20 @@ Settings can be configured in `.env` (written by `install.sh`) or in the plain-t
 | `BACKUP_DIR` | `<STACKS_DIR>/automaint/backups` | Backup destination |
 | `KEEP_DAYS` | `14` | Days of dated snapshots & rotated logs to keep |
 | `RESTORE_TEST_DAY` | `Sun` | `Mon`..`Sun`, `daily`, or `off` |
-| `PUSH` | `0` | `1` on a build/publish host, `0` on pull-only hosts (`docker-push-guard` blocks accidental pushes) |
+| `PUSH` | `0` | `1` to allow image pushing, `0` on pull-only nodes (`docker-push-guard` blocks accidental pushes) |
 | `PUSH_STACKS` | *(empty)* | Space-separated stack names to pass `--push` to when `PUSH=1` (empty = all built stacks) |
 | `VULNSCAN_CONTAINER` | `auto` | Auto-detect running `vulnscan` container, specify a name, or `off` |
 | `VULNSCAN_TIMEOUT` | `3h` | Max wait for `vulnscan` step |
 | `PING_URL` | *(empty)* | Optional healthchecks.io URL (`/start`, success, `/fail`) |
 
-Validate configuration anytime:
-
-```bash
-docker exec automaint automaint check-config
-```
-
 ---
 
-## Stack Conventions
+## Stack Contracts for Agent-Built LOB Apps
 
-### Custom Builds (`image-builder`)
-If a stack directory contains an executable `image-builder` script, `cc.sh` runs `./image-builder` (passing `--push` when `PUSH=1` and the stack is eligible). Otherwise, if a `Dockerfile` is present, `cc.sh` runs `docker build --pull -t <stack>:latest .`.
-
-### External Host Paths (`backup-paths`)
-A stack with data outside its directory can include a `backup-paths` file (one host path per line; `#` comments; `!pattern` rsync excludes). Mount the parent paths read-only under `/host` in `docker-compose.override.yml` so `automaint` can back them up safely.
-
-### Custom Verification (`restore-test`)
-An executable `restore-test` script inside a stack directory is invoked during the weekly restore test with the restored scratch directory as `$1`.
-
----
-
-## Security & Isolation
-
-- Runs as the host user (`PUID:PGID`) + `DOCKER_GID` with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and bounded tmpfs.
-- Because `automaint` mounts `/var/run/docker.sock`, keep `docker-compose.yml` mode `644` and `.env` mode `600`.
-- `docker-push-guard` wraps `/usr/local/bin/docker` and refuses `push` / `buildx --push` whenever `PUSH=0`.
+- **Custom builds (`image-builder`):** If a stack directory has an executable `image-builder`, `cc.sh` executes it (passing `--push` only when `PUSH=1` and eligible). Otherwise, if a `Dockerfile` is present, `cc.sh` runs `docker build --pull -t <stack>:latest .`.
+- **Automatic rollback (`healthcheck`):** Stacks with `HEALTHCHECK` definitions are waited on after updates (`-healthwait 180`). Unhealthy updates automatically roll back to the pre-update image ID.
+- **External host paths (`backup-paths`):** Lists host paths outside the stack directory to mirror into `_paths/` during backup (mounted read-only under `/host` via `docker-compose.override.yml`).
+- **Custom verification (`restore-test`):** Executable `restore-test` scripts inside a stack run on the restored scratch copy during weekly restore verification.
 
 ---
 
