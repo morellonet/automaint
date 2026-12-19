@@ -18,8 +18,8 @@ flowchart LR
     Sock["/var/run/docker.sock"]
     StacksDir["STACKS_DIR (mounted 1:1 at host path)"]
     DockerCfg["DOCKER_CONFIG_FILE (ro)"]
-    Backups["backups/<stack> & daily/YYYY-MM-DD/"]
-    Logs["logs/cc-<node>.log & state/last-run.json"]
+    Backups["backups/&lt;stack&gt; &amp; daily/YYYY-MM-DD/"]
+    Logs["logs/cc-&lt;node&gt;.log &amp; state/last-run.json"]
   end
 
   subgraph Container["automaint Container (PUID:PGID + DOCKER_GID, read_only)"]
@@ -96,7 +96,7 @@ sequenceDiagram
   end
 
   opt Newer automaint image pulled
-    Cron->>Helper: docker run --rm automaint-restart (sleep 5; docker compose up -d)
+    Cron->>Helper: docker run --rm automaint-restart (sleep 5 && docker compose up -d)
   end
 ```
 
