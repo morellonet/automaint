@@ -26,7 +26,7 @@ Small and medium-sized organizations building LOB applications with agentic work
 |---|---|---|
 | **[automaint](https://github.com/morellonet/automaint)** | Nightly backup, restore-test, rebuild, update + rollback, self-update, alerting | Works standalone; auto-detects a running `vulnscan` container (`VULNSCAN_CONTAINER=auto`) to trigger baseline + post-update scans |
 | **[vulnscan](https://github.com/morellonet/vulnscan)** | Daily Syft/Grype CVE scanning, registry update checks, HTML report & email digest | Works standalone; receives `automaint`'s `last-run.json` via stdin to render the **Nightly maintenance** card and CVEs resolved |
-| **[containerize-skill](https://github.com/morellonet/containerize-skill)** | Agent skill for packaging existing LOB repos onto minimal bases with `image-builder` and hardened Compose | Generates stacks conforming to `automaint`'s `image-builder`, `healthcheck`, `backup-paths`, and `restore-test` contracts |
+| **[containerize](https://github.com/morellonet/skills/tree/main/skills/containerize)** | Agent skill for packaging existing LOB repos onto minimal bases with `image-builder` and hardened Compose | Generates stacks conforming to `automaint`'s `image-builder`, `healthcheck`, `backup-paths`, and `restore-test` contracts |
 
 ---
 
